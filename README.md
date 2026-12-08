@@ -1,19 +1,21 @@
-# Pump.fun 6H Paper Bot — Selective Surge Probes
+# Pump.fun 6H Paper Bot — Early Probe + Pyramid
 
 [![make.fun bounty](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
-[![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/boboiday/pumpfun-6h-paper-bot/rank.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
-[![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/boboiday/pumpfun-6h-paper-bot/reward.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
+[![make.fun rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/boboiday/pumpfun-6h-paper-bot/rank.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
+[![make.fun reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/boboiday/pumpfun-6h-paper-bot/reward.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
 
-A deterministic paper-trading bot for the pumpfun replay harness. It waits for a young coin whose price has climbed steadily over roughly seventy-five slots without going vertical, backed by broad buying: many distinct buyers, buy volume well ahead of sells, no single wallet dominating, and no creator selling into the move. Only then does it risk a small probe, capped by the reserve-based order limit, a fraction of equity, and a cash reserve it refuses to spend. One new position per batch at most, and re-entries need a cooldown plus a higher price than the last exit.
+## Strategy
 
-Winners may earn one careful add at a time, only near their peak with fresh buy flow and room under a cost target. Losers are cut quickly below average cost, trailing stops tighten as gains grow, flow reversals and stale coins are sold, and partial profits are banked at strong multiples and at large real reserves. Size halves or quarters as equity falls, and new entries pause in deep drawdown except for a late breadth guarantee that keeps enough round trips flowing.
+Waiting for confirmed momentum on pump.fun means buying the top, so this bot does the opposite. It places a tiny probe — at most 0.02 SOL — on newborn coins within their first 200 slots, once the real reserve shows 1–8 SOL and at least three trades have printed. No momentum or flow filter gates the probe; breadth across many fresh coins is the point, and each probe is small enough that a fast cut at 80% of average cost costs very little.
+
+Size only follows proof. A position that has climbed to at least 1.5x average cost, still sits within 5% of its peak since entry, and shows more buy than sell volume over the last 30 slots earns a pyramid add, capped by a per-position target share of equity. Winners are trimmed in stages at 1.8x and 3.0x, harvested as the real reserve approaches graduation, and protected by a trailing exit once the peak is well above cost. Stale coins with no trade for 240 slots and old positions that never moved are sold outright. A cash reserve of 20% of equity is always kept back, adds shrink when equity falls under 7 SOL, and in a deep drawdown only positions already up more than 100% may receive more size. A mint is entered at most once, ever.
+
+The bot is deterministic Python 3.13 standard library only: no clock, no environment, no randomness, no network. It speaks the agent-fun/replay/v2 newline-JSON protocol, answers every batch with exactly one reply line, and never crashes on malformed input — worst case it replies with empty orders.
 
 ## Run
-
-Python 3.13, standard library only. The bot speaks newline-delimited JSON on stdin/stdout:
 
 ```sh
 python3 main.py
 ```
 
-Send a `hello` message, then `batch` messages; it replies to each batch with one compact JSON line of orders and exits on `done`. No network, clock, environment, or randomness is used, so identical input produces identical output.
+The bot reads newline-delimited JSON messages (`hello`, then `batch` messages) on stdin and writes one compact `reply` JSON line per batch on stdout. A `done` message ends the run cleanly with no reply.
