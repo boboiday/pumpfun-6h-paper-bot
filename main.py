@@ -1,461 +1,522 @@
 #!/usr/bin/env python3
-"""Deterministic Pump.fun 6h paper-trading bot.
+"""Deterministic Pump.fun 6H paper-trading bot: probe small, add only to
+proven momentum, and leave quickly when the move breaks.
 
-Protocol: hello -> no reply; batch -> exactly one reply echoing seq;
-done -> no reply and exit. All u64 quantities arrive as decimal strings.
-Strategy: small momentum probes on young, actively traded coins, adds
-only into proven winners, and disciplined trailing/stale exits.
+Protocol: hello is stored without a reply, each batch gets exactly one
+reply, and done exits without a reply. Event kinds are the full strings
+CreateEvent, TradeEvent, and CompleteEvent.
 """
+
 import json
 import sys
+from fractions import Fraction
 
-SOL = 1_000_000_000
-MIN_ORDER = SOL // 100  # 0.01 SOL
+LAMPORTS = 1_000_000_000
+MIN_ORDER = 10_000_000  # 0.01 SOL
+MAX_ORDERS = 16
+MAX_COINS = 8000
 
 
 def as_int(value, default=0):
-    try:
-        if value is None:
-            return default
+    if value is None:
+        return default
+    if isinstance(value, bool):
         return int(value)
-    except (TypeError, ValueError):
-        return default
+    return int(value)
 
 
-def first_int(obj, keys, default=0):
-    if not isinstance(obj, dict):
-        return default
-    for key in keys:
-        if key in obj and obj[key] is not None:
-            return as_int(obj[key], default)
+def first_int(mapping, names, default=None):
+    for name in names:
+        if name in mapping and mapping[name] is not None:
+            return as_int(mapping[name])
     return default
-
-
-def nested(obj, keys):
-    if not isinstance(obj, dict):
-        return {}
-    for key in keys:
-        val = obj.get(key)
-        if isinstance(val, dict):
-            return val
-    return {}
 
 
 class Bot:
     def __init__(self):
+        self.capital = 0
+        self.cash = None
         self.caps = {}
-        self.capital = 10 * SOL
-        self.fees = {}
-        self.cash = self.capital
-        self.positions = {}       # mint -> [token_amount, cost_lamports]
-        self.pending = {}         # mint -> order dict
-        self.pending_by_id = {}   # client_id -> mint
-        self.created = {}         # mint -> first slot seen
-        self.trades = {}          # mint -> trade count
-        self.last_trade = {}      # mint -> slot
-        self.flow = {}            # mint -> list of [slot, buy_quote, sell_quote]
-        self.vq = {}              # mint -> virtual quote reserves
-        self.vt = {}              # mint -> virtual token reserves
-        self.rq = {}              # mint -> real quote reserves
-        self.completed = set()
+        self.current_slot = 0
+        self.coins = {}
+        self.positions = {}
+        self.pending = {}
         self.entered = set()
-        self.peak_price = {}      # mint -> best price seen while held
-        self.last_buy_slot = {}
-        self.first_held_slot = {}
-        self.partials_done = {}   # mint -> set of thresholds taken
-        self.harvest_done = {}    # mint -> set of rq thresholds taken
-        self.peak_equity = 0
         self.counter = 0
-        self.slot = 0
+        self.peak_equity = 0
+        self.equity = 0
 
-    # ---------- state ingestion ----------
-    def on_hello(self, msg):
-        caps = msg.get("caps")
-        if isinstance(caps, dict):
-            self.caps = caps
-        capital = msg.get("capital")
+    def coin(self, mint):
+        if mint not in self.coins:
+            self.coins[mint] = {
+                "mint": mint,
+                "created_slot": None,
+                "first_slot": self.current_slot,
+                "last_slot": self.current_slot,
+                "virtual_quote_reserves": 0,
+                "virtual_token_reserves": 0,
+                "real_quote_reserves": 0,
+                "real_token_reserves": 0,
+                "trades": 0,
+                "volume": [],
+                "complete": False,
+                "touched": False,
+                "peak_price": None,
+            }
+        return self.coins[mint]
+
+    @staticmethod
+    def price(coin):
+        vt = coin["virtual_token_reserves"]
+        vq = coin["virtual_quote_reserves"]
+        if vt > 0 and vq > 0:
+            return Fraction(vq, vt)
+        return None
+
+    def store_hello(self, msg):
+        capital = msg.get("capital") or {}
         if isinstance(capital, dict):
-            self.capital = first_int(capital, ("lamports", "amount", "cash"), self.capital)
-        elif capital is not None:
-            self.capital = as_int(capital, self.capital)
-        fees = msg.get("fees")
-        if isinstance(fees, dict):
-            self.fees = fees
-        self.cash = self.capital
-        self.peak_equity = max(self.peak_equity, self.capital)
+            self.capital = as_int(capital.get("lamports"), self.capital)
+            cash = first_int(capital, ("cash_lamports", "cash"))
+            if cash is not None:
+                self.cash = cash
+        cash = first_int(msg, ("cash_lamports",))
+        if cash is not None:
+            self.cash = cash
+        if self.cash is None and self.capital:
+            self.cash = self.capital
+        caps = msg.get("caps") or msg.get("limits") or {}
+        if isinstance(caps, dict):
+            self.caps = {str(k): as_int(v) for k, v in caps.items()
+                         if isinstance(v, (int, str)) and not isinstance(v, bool)}
+        self.current_slot = max(self.current_slot, as_int(msg.get("slot")))
+        if self.capital:
+            self.peak_equity = max(self.peak_equity, self.capital)
+            self.equity = self.capital
+        for pos in msg.get("positions") or []:
+            self.sync_position(pos)
 
-    def price(self, mint):
-        vt = self.vt.get(mint, 0)
-        vq = self.vq.get(mint, 0)
-        if vt <= 0 or vq <= 0:
-            return 0.0
-        return vq / vt
-
-    def note_reserves(self, mint, obj):
-        if not mint or not isinstance(obj, dict):
+    def sync_position(self, pos):
+        if not isinstance(pos, dict):
             return
-        src = obj
-        reserves = nested(obj, ("reserves", "curve", "bonding_curve"))
-        if reserves:
-            merged = dict(reserves)
-            merged.update(obj)
-            src = merged
-        vq = first_int(src, ("virtual_quote_reserves", "vq", "virtual_quote", "quote_reserves"))
-        vt = first_int(src, ("virtual_token_reserves", "vt", "virtual_token", "token_reserves"))
-        rq = first_int(src, ("real_quote_reserves", "rq", "real_quote"))
-        if vq > 0:
-            self.vq[mint] = vq
-        if vt > 0:
-            self.vt[mint] = vt
-        if rq > 0:
-            self.rq[mint] = rq
-        elif vq > 0 and mint not in self.rq:
-            # Fall back to virtual quote only when no real figure exists.
-            self.rq[mint] = vq
-
-    def on_event(self, ev, touched):
-        if not isinstance(ev, dict):
-            return
-        kind = ev.get("event") or ev.get("kind") or ev.get("type") or ""
-        mint = ev.get("mint") or ev.get("token") or ev.get("address")
+        mint = pos.get("mint") or pos.get("token") or pos.get("address")
         if not mint:
             return
-        mint = str(mint)
-        touched.add(mint)
-        slot = first_int(ev, ("slot",), self.slot)
-        if mint not in self.created:
-            self.created[mint] = slot
-        self.note_reserves(mint, ev)
-        if kind == "Create":
-            self.created[mint] = slot
-        elif kind == "Trade":
-            self.trades[mint] = self.trades.get(mint, 0) + 1
-            self.last_trade[mint] = slot
-            quote = first_int(ev, ("quote_amount", "quote_lamports", "sol_amount", "amount"))
-            side = str(ev.get("side") or "").lower()
-            is_buy = ev.get("is_buy")
-            if is_buy is None:
-                is_buy = side in ("buy", "b")
-            flow = self.flow.setdefault(mint, [])
-            flow.append([slot, quote if is_buy else 0, 0 if is_buy else quote])
-            cutoff = self.slot - 60
-            self.flow[mint] = [f for f in flow if f[0] >= cutoff]
-        elif kind == "Complete":
-            self.completed.add(mint)
-
-    def on_mark(self, mark, touched):
-        if not isinstance(mark, dict):
+        tokens = first_int(pos, ("token_amount", "tokens", "amount"), 0)
+        cost = first_int(
+            pos,
+            ("cost_lamports", "total_cost_lamports", "basis_lamports",
+             "invested_lamports", "quote_lamports"),
+            0,
+        )
+        if tokens <= 0:
+            self.positions.pop(mint, None)
             return
-        mint = mark.get("mint") or mark.get("token") or mark.get("address")
-        if not mint:
-            return
-        mint = str(mint)
-        touched.add(mint)
-        if mint not in self.created:
-            self.created[mint] = self.slot
-        self.note_reserves(mint, mark)
+        old = self.positions.get(mint)
+        if old is None:
+            old = {
+                "mint": mint,
+                "tokens": tokens,
+                "cost": cost,
+                "first_buy_slot": self.current_slot,
+                "last_buy_slot": self.current_slot - 25,
+                "partial_done": set(),
+                "harvest_done": set(),
+            }
+            self.positions[mint] = old
+        else:
+            old["tokens"] = tokens
+            if cost:
+                old["cost"] = cost
+        self.entered.add(mint)
+        self.coin(mint)
 
-    def on_fill(self, fill):
+    def apply_fill(self, fill, positions_authoritative):
         if not isinstance(fill, dict):
             return
-        client_id = fill.get("client_id") or fill.get("id")
-        mint = fill.get("mint") or fill.get("token")
-        if client_id is not None and str(client_id) in self.pending_by_id:
-            mint = self.pending_by_id.pop(str(client_id))
+        client_id = fill.get("client_id") or fill.get("clientId")
+        mint = fill.get("mint") or fill.get("token") or fill.get("address")
+        side = str(fill.get("side") or "").lower()
+        pending = None
+        if client_id in self.pending:
+            pending = self.pending.pop(client_id)
+        elif mint:
+            for cid, order in list(self.pending.items()):
+                if order["mint"] == mint and (not side or order["side"] == side):
+                    pending = self.pending.pop(cid)
+                    break
+        if mint is None and pending is not None:
+            mint = pending["mint"]
         if not mint:
             return
-        mint = str(mint)
-        order = self.pending.pop(mint, None)
-        if order is not None:
-            self.pending_by_id.pop(str(order.get("client_id")), None)
-        side = str(fill.get("side") or (order or {}).get("side") or "").lower()
-        quote = first_int(fill, ("quote_amount", "quote_lamports", "cost_lamports", "amount"))
-        tokens = first_int(fill, ("token_amount", "tokens", "amount_tokens"))
-        if side == "buy" and tokens > 0:
-            pos = self.positions.get(mint, [0, 0])
-            pos[0] += tokens
-            pos[1] += quote
-            self.positions[mint] = pos
-            self.cash -= quote
-        elif side == "sell" and tokens > 0:
-            pos = self.positions.get(mint, [0, 0])
-            if pos[0] > 0:
-                keep = max(0, pos[0] - tokens)
-                pos[1] = pos[1] * keep // pos[0] if keep else 0
-                pos[0] = keep
-            if pos[0] <= 0:
-                self.positions.pop(mint, None)
-            else:
+        if not side and pending is not None:
+            side = pending["side"]
+        self.coin(mint)
+        if side == "buy":
+            self.entered.add(mint)
+        if positions_authoritative:
+            if side == "buy" and mint in self.positions:
+                self.positions[mint]["last_buy_slot"] = self.current_slot
+            return
+        tokens = first_int(fill, ("token_amount", "tokens", "amount"), 0)
+        quote = first_int(
+            fill,
+            ("cost_lamports", "quote_lamports", "amount_lamports",
+             "proceeds_lamports", "lamports"),
+            0,
+        )
+        if side == "buy":
+            pos = self.positions.get(mint)
+            if pos is None:
+                pos = {
+                    "mint": mint,
+                    "tokens": 0,
+                    "cost": 0,
+                    "first_buy_slot": self.current_slot,
+                    "last_buy_slot": self.current_slot,
+                    "partial_done": set(),
+                    "harvest_done": set(),
+                }
                 self.positions[mint] = pos
-            self.cash += quote
+            pos["tokens"] += tokens
+            pos["cost"] += quote
+            pos["last_buy_slot"] = self.current_slot
+        elif side == "sell" and mint in self.positions:
+            pos = self.positions[mint]
+            if tokens >= pos["tokens"]:
+                del self.positions[mint]
+            else:
+                if pos["tokens"] > 0:
+                    pos["cost"] -= pos["cost"] * tokens // pos["tokens"]
+                pos["tokens"] -= tokens
 
-    def on_portfolio(self, msg):
-        portfolio = nested(msg, ("portfolio", "state", "account"))
-        src = portfolio if portfolio else msg
-        cash = None
-        if isinstance(src.get("cash"), dict):
-            cash = first_int(src["cash"], ("lamports", "amount"), -1)
-        elif "cash" in src:
-            cash = as_int(src.get("cash"), -1)
-        elif "cash_lamports" in src:
-            cash = as_int(src.get("cash_lamports"), -1)
-        elif "lamports" in src and portfolio:
-            cash = as_int(src.get("lamports"), -1)
-        if cash is not None and cash >= 0:
-            self.cash = cash
-        positions = src.get("positions")
-        if isinstance(positions, dict):
-            positions = [dict(v, mint=k) if isinstance(v, dict) else {"mint": k}
-                         for k, v in positions.items()]
-        if isinstance(positions, list):
-            fresh = {}
-            for pos in positions:
-                if not isinstance(pos, dict):
-                    continue
-                mint = pos.get("mint") or pos.get("token")
-                if not mint:
-                    continue
-                tokens = first_int(pos, ("token_amount", "tokens", "amount"))
-                cost = first_int(pos, ("cost_lamports", "cost", "quote_amount"))
-                if tokens > 0:
-                    fresh[str(mint)] = [tokens, cost]
-            self.positions = fresh
+    def apply_errors(self, errors):
+        if not errors:
+            return
+        identified = False
+        for err in errors:
+            if not isinstance(err, dict):
+                continue
+            client_id = err.get("client_id") or err.get("clientId")
+            mint = err.get("mint") or err.get("token") or err.get("address")
+            if client_id in self.pending:
+                del self.pending[client_id]
+                identified = True
+            elif mint:
+                for cid, order in list(self.pending.items()):
+                    if order["mint"] == mint:
+                        del self.pending[cid]
+                        identified = True
+        if not identified:
+            self.pending.clear()
 
-    # ---------- valuation ----------
-    def equity(self):
-        total = self.cash
-        for mint, (tokens, _cost) in self.positions.items():
-            total += int(tokens * self.price(mint))
-        return total
+    def apply_event(self, event):
+        if not isinstance(event, dict):
+            return
+        kind = event.get("event")
+        mint = event.get("mint") or event.get("token") or event.get("address")
+        if not mint:
+            return
+        slot = as_int(event.get("slot"), self.current_slot)
+        self.current_slot = max(self.current_slot, slot)
+        coin = self.coin(mint)
+        coin["last_slot"] = max(coin["last_slot"], slot)
+        coin["touched"] = True
+        for field in ("virtual_quote_reserves", "virtual_token_reserves",
+                      "real_quote_reserves", "real_token_reserves"):
+            if field in event and event[field] is not None:
+                coin[field] = as_int(event[field])
+        if kind == "CreateEvent":
+            if coin["created_slot"] is None:
+                coin["created_slot"] = slot
+        elif kind == "TradeEvent":
+            if coin["created_slot"] is None:
+                coin["created_slot"] = coin["first_slot"]
+            coin["trades"] += 1
+            quote = first_int(event, ("quote_amount", "quote_lamports",
+                                      "amount_lamports"), 0)
+            is_buy = event.get("is_buy")
+            if is_buy is None:
+                side = str(event.get("side") or event.get("direction") or
+                           event.get("trade_type") or "").lower()
+                is_buy = side != "sell"
+            coin["volume"].append((slot, quote, bool(is_buy)))
+        elif kind == "CompleteEvent":
+            coin["complete"] = True
+        price = self.price(coin)
+        if price is not None and mint in self.positions:
+            if coin["peak_price"] is None or price > coin["peak_price"]:
+                coin["peak_price"] = price
 
-    def pending_buy_total(self):
-        total = 0
-        for order in self.pending.values():
-            if order.get("side") == "buy":
-                total += as_int(order.get("quote_lamports"))
-        return total
+    def prune(self):
+        cutoff = self.current_slot - 30
+        for coin in self.coins.values():
+            if coin["volume"]:
+                coin["volume"] = [v for v in coin["volume"] if v[0] > cutoff]
+        if len(self.coins) <= MAX_COINS:
+            return
+        protected = set(self.positions)
+        protected.update(order["mint"] for order in self.pending.values())
+        removable = sorted(
+            (c for c in self.coins.values() if c["mint"] not in protected),
+            key=lambda c: (c["last_slot"], c["mint"]),
+        )
+        excess = len(self.coins) - MAX_COINS
+        for coin in removable[:excess]:
+            del self.coins[coin["mint"]]
 
-    def max_buy(self, mint):
-        return self.rq.get(mint, 0) * 100 // 10000
+    def compute_equity(self):
+        cash = self.cash
+        if cash is None:
+            cash = self.capital - sum(p["cost"] for p in self.positions.values())
+        total = cash
+        for mint, pos in self.positions.items():
+            coin = self.coins.get(mint)
+            price = self.price(coin) if coin else None
+            if price is not None:
+                total += int(pos["tokens"] * price)
+            else:
+                total += pos["cost"]
+        self.equity = max(total, 0)
+        self.peak_equity = max(self.peak_equity, self.equity)
+        return cash
 
-    # ---------- order helpers ----------
-    def next_id(self):
+    def next_client_id(self):
         self.counter += 1
-        return "b%d" % self.counter
+        return "o%d" % self.counter
 
-    def add_buy(self, orders, mint, size, slippage):
-        if mint in self.pending or size < MIN_ORDER or len(orders) >= 16:
-            return False
-        order = {
-            "side": "buy",
-            "client_id": self.next_id(),
-            "mint": mint,
-            "quote_lamports": str(int(size)),
-            "max_slippage_bps": slippage,
-        }
-        orders.append(order)
-        self.pending[mint] = order
-        self.pending_by_id[order["client_id"]] = mint
-        self.entered.add(mint)
-        self.last_buy_slot[mint] = self.slot
-        return True
-
-    def add_sell(self, orders, mint, tokens, slippage):
-        if mint in self.pending or tokens <= 0 or len(orders) >= 16:
-            return False
-        order = {
-            "side": "sell",
-            "client_id": self.next_id(),
-            "mint": mint,
-            "token_amount": str(int(tokens)),
-            "max_slippage_bps": slippage,
-        }
-        orders.append(order)
-        self.pending[mint] = order
-        self.pending_by_id[order["client_id"]] = mint
-        return True
-
-    # ---------- strategy ----------
-    def decide(self, touched):
-        orders = []
-        equity = self.equity()
-        if equity > self.peak_equity:
-            self.peak_equity = equity
-        drawdown = 0.0
-        if self.peak_equity > 0:
-            drawdown = 1.0 - equity / self.peak_equity
-        free_cash = self.cash - self.pending_buy_total()
+    def make_orders(self):
+        cash = self.compute_equity()
+        equity = self.equity
+        pending_mints = {o["mint"] for o in self.pending.values()}
+        pending_buys = sum(o["quote_lamports"] for o in self.pending.values()
+                           if o["side"] == "buy")
+        free_cash = cash - pending_buys
         spendable = free_cash - equity * 20 // 100
+        orders = []
+        order_mints = set()
+        max_orders = MAX_ORDERS
+        for name in ("max_orders_per_batch", "max_orders", "orders_per_batch"):
+            if name in self.caps and self.caps[name] > 0:
+                max_orders = min(max_orders, self.caps[name])
 
-        held = sorted(self.positions.keys())
-        for mint in held:
-            if mint not in self.first_held_slot:
-                self.first_held_slot[mint] = self.slot
-            p = self.price(mint)
-            if p > self.peak_price.get(mint, 0.0):
-                self.peak_price[mint] = p
+        def room_for_order(mint):
+            return (len(orders) < max_orders and mint not in pending_mints
+                    and mint not in order_mints)
 
-        # Risk off before risk on: exits are decided ahead of any new buy.
-        for mint in held:
-            if len(orders) >= 16:
-                break
-            if mint in self.pending:
+        def add_sell(mint, tokens, slippage):
+            if tokens <= 0 or not room_for_order(mint):
+                return False
+            order = {
+                "side": "sell",
+                "client_id": self.next_client_id(),
+                "mint": mint,
+                "token_amount": str(int(tokens)),
+                "max_slippage_bps": slippage,
+            }
+            orders.append(order)
+            order_mints.add(mint)
+            self.pending[order["client_id"]] = {
+                "mint": mint, "side": "sell", "quote_lamports": 0,
+                "token_amount": int(tokens),
+            }
+            return True
+
+        def add_buy(mint, quote, slippage):
+            nonlocal spendable
+            if quote <= 0 or quote > spendable or not room_for_order(mint):
+                return False
+            order = {
+                "side": "buy",
+                "client_id": self.next_client_id(),
+                "mint": mint,
+                "quote_lamports": str(int(quote)),
+                "max_slippage_bps": slippage,
+            }
+            orders.append(order)
+            order_mints.add(mint)
+            spendable -= quote
+            self.pending[order["client_id"]] = {
+                "mint": mint, "side": "buy", "quote_lamports": int(quote),
+                "token_amount": 0,
+            }
+            return True
+
+        # Exits, partials, and harvests first.
+        for mint in sorted(self.positions):
+            pos = self.positions[mint]
+            coin = self.coins.get(mint)
+            if coin is None or pos["tokens"] <= 0 or pos["cost"] <= 0:
                 continue
-            tokens, cost = self.positions[mint]
-            p = self.price(mint)
-            if tokens <= 0 or p <= 0 or cost <= 0:
+            price = self.price(coin)
+            if price is None:
                 continue
-            avg = cost / tokens
-            peak = self.peak_price.get(mint, p)
-            held_slots = self.slot - self.first_held_slot.get(mint, self.slot)
-            stale = self.slot - self.last_trade.get(mint, self.first_held_slot.get(mint, self.slot)) >= 240
-            full = (
-                p <= 0.80 * avg
-                or (peak >= 1.4 * avg and p <= 0.85 * peak)
+            avg = Fraction(pos["cost"], pos["tokens"])
+            if coin["peak_price"] is None or price > coin["peak_price"]:
+                coin["peak_price"] = price
+            peak = coin["peak_price"]
+            held_slots = self.current_slot - pos["first_buy_slot"]
+            stale = self.current_slot - coin["last_slot"] >= 240
+            full_exit = (
+                price <= avg * Fraction(80, 100)
+                or (peak >= avg * Fraction(140, 100)
+                    and price <= peak * Fraction(85, 100))
                 or stale
-                or (held_slots > 1500 and p < 1.10 * avg)
-                or mint in self.completed
+                or (held_slots > 1500 and price < avg * Fraction(110, 100))
             )
-            if full:
-                self.add_sell(orders, mint, tokens, 3500)
+            if full_exit:
+                add_sell(mint, pos["tokens"], 2000)
                 continue
-            taken = self.partials_done.setdefault(mint, set())
-            partial = False
-            for threshold in (3.0, 1.8):
-                if p >= threshold * avg and threshold not in taken:
-                    if self.add_sell(orders, mint, max(1, tokens * 30 // 100), 3500):
-                        taken.add(threshold)
-                        partial = True
-                    break
-            if partial:
+            rq = coin["real_quote_reserves"]
+            harvest_level = None
+            if rq >= 68 * LAMPORTS and 68 not in pos["harvest_done"]:
+                harvest_level = 68
+            elif rq >= 50 * LAMPORTS and 50 not in pos["harvest_done"]:
+                harvest_level = 50
+            if harvest_level is not None:
+                if add_sell(mint, pos["tokens"] * 40 // 100, 2000):
+                    pos["harvest_done"].add(50)
+                    if harvest_level == 68:
+                        pos["harvest_done"].add(68)
                 continue
-            harvested = self.harvest_done.setdefault(mint, set())
-            for rq_level in (68, 50):
-                if self.rq.get(mint, 0) >= rq_level * SOL and rq_level not in harvested:
-                    if self.add_sell(orders, mint, max(1, tokens * 40 // 100), 3500):
-                        harvested.add(rq_level)
-                    break
+            multiple = price / avg if avg > 0 else Fraction(0)
+            partial_level = None
+            if multiple >= Fraction(30, 10) and 30 not in pos["partial_done"]:
+                partial_level = 30
+            elif multiple >= Fraction(18, 10) and 18 not in pos["partial_done"]:
+                partial_level = 18
+            if partial_level is not None:
+                if add_sell(mint, pos["tokens"] * 30 // 100, 2000):
+                    pos["partial_done"].add(18)
+                    if partial_level == 30:
+                        pos["partial_done"].add(30)
 
-        # Adds: only into proven winners still near their peak.
-        for mint in held:
-            if len(orders) >= 16 or spendable < MIN_ORDER:
-                break
-            if mint in self.pending:
+        # Adds to proven winners.
+        drawdown_bad = (
+            self.peak_equity > 0
+            and equity * 100 < self.peak_equity * 65
+        )
+        add_candidates = []
+        for mint, pos in self.positions.items():
+            coin = self.coins.get(mint)
+            if coin is None or pos["tokens"] <= 0 or pos["cost"] <= 0:
                 continue
-            tokens, cost = self.positions[mint]
-            p = self.price(mint)
-            if tokens <= 0 or p <= 0 or cost <= 0:
+            if mint in pending_mints or mint in order_mints:
                 continue
-            avg = cost / tokens
-            gain = p / avg
-            if self.slot - self.last_buy_slot.get(mint, -10 ** 9) < 25:
+            if self.current_slot - pos["last_buy_slot"] < 25:
                 continue
-            if gain < 1.5:
+            price = self.price(coin)
+            if price is None:
                 continue
-            if drawdown > 0.35 and gain <= 2.0:
+            avg = Fraction(pos["cost"], pos["tokens"])
+            if price < avg * Fraction(150, 100):
                 continue
-            peak = self.peak_price.get(mint, p)
-            if peak > 0 and p < 0.95 * peak:
+            if drawdown_bad and price <= avg * 2:
                 continue
-            buy_flow = sum(f[1] for f in self.flow.get(mint, []) if f[0] >= self.slot - 30)
-            sell_flow = sum(f[2] for f in self.flow.get(mint, []) if f[0] >= self.slot - 30)
-            if buy_flow <= sell_flow:
+            peak = coin["peak_price"] or price
+            if price < peak * Fraction(95, 100):
                 continue
-            target_pct = 35 if (gain > 2.0 and self.rq.get(mint, 0) > 25 * SOL) else 15
-            room = equity * target_pct // 100 - int(tokens * p)
-            size = min(self.max_buy(mint), equity * 3 // 100, room, spendable)
-            if equity < 7 * SOL:
+            buy_vol = sum(q for s, q, b in coin["volume"]
+                          if b and s > self.current_slot - 30)
+            sell_vol = sum(q for s, q, b in coin["volume"]
+                           if not b and s > self.current_slot - 30)
+            if buy_vol <= sell_vol:
+                continue
+            add_candidates.append((-(price / avg), mint))
+        for _, mint in sorted(add_candidates):
+            pos = self.positions[mint]
+            coin = self.coins[mint]
+            price = self.price(coin)
+            avg = Fraction(pos["cost"], pos["tokens"])
+            rq = coin["real_quote_reserves"]
+            cap = rq * 100 // 10000
+            target_pct = 35 if (price > avg * 2 and rq > 25 * LAMPORTS) else 15
+            current_value = int(pos["tokens"] * price)
+            room = equity * target_pct // 100 - current_value
+            size = min(cap, equity * 3 // 100, room, spendable)
+            if equity < 7 * LAMPORTS:
                 size //= 2
             if size < MIN_ORDER:
                 continue
-            if self.add_buy(orders, mint, size, 2000):
-                spendable -= size
+            if add_buy(mint, size, 3500):
+                pos["last_buy_slot"] = self.current_slot
 
-        # Entries: at most two fresh probes per batch, five committed mints.
-        committed = set(self.positions.keys())
-        for mint, order in self.pending.items():
-            if order.get("side") == "buy":
-                committed.add(mint)
+        # Fresh probe entries: one mechanism, escalated only via adds above.
+        committed = len(self.positions) + sum(
+            1 for o in self.pending.values() if o["side"] == "buy")
+        entries = 0
         candidates = []
-        for mint in touched:
-            if mint in self.entered or mint in self.positions or mint in self.pending:
+        for mint, coin in self.coins.items():
+            if mint in self.entered or mint in self.positions:
                 continue
-            if mint in self.completed:
+            if mint in pending_mints or mint in order_mints:
                 continue
-            if self.slot - self.created.get(mint, self.slot) > 200:
+            if not coin["touched"] or coin["complete"]:
                 continue
-            rq = self.rq.get(mint, 0)
-            if rq < SOL or rq > 8 * SOL:
+            created = coin["created_slot"]
+            if created is None or self.current_slot - created > 200:
                 continue
-            if self.trades.get(mint, 0) < 3:
+            rq = coin["real_quote_reserves"]
+            if rq < LAMPORTS or rq > 8 * LAMPORTS:
                 continue
-            if self.max_buy(mint) < MIN_ORDER:
+            if coin["trades"] < 3:
                 continue
-            candidates.append(mint)
-        candidates.sort(key=lambda m: (-self.rq.get(m, 0), m))
-        placed = 0
-        for mint in candidates:
-            if placed >= 2 or len(orders) >= 16 or len(committed) >= 5:
+            cap = rq * 100 // 10000
+            if cap < MIN_ORDER:
+                continue
+            candidates.append((-rq, mint))
+        for _, mint in sorted(candidates):
+            if entries >= 2 or committed >= 5:
                 break
-            if spendable < MIN_ORDER:
-                break
-            size = min(self.max_buy(mint), SOL * 2 // 100, equity * 4 // 1000, spendable)
-            if size < MIN_ORDER:
+            coin = self.coins[mint]
+            cap = coin["real_quote_reserves"] * 100 // 10000
+            probe = min(cap, 20_000_000, equity * 4 // 1000, spendable)
+            if probe < MIN_ORDER:
                 continue
-            if self.add_buy(orders, mint, size, 2000):
-                spendable -= size
-                committed.add(mint)
-                placed += 1
-        return orders
+            if add_buy(mint, probe, 3500):
+                self.entered.add(mint)
+                entries += 1
+                committed += 1
+        return orders[:max_orders]
 
-    def prune(self):
-        if len(self.created) <= 8000:
-            return
-        keep = set(self.positions.keys()) | set(self.pending.keys())
-        ranked = sorted(self.created.items(), key=lambda kv: (kv[1], kv[0]))
-        for mint, _slot in ranked:
-            if len(self.created) <= 8000:
-                break
-            if mint in keep:
-                continue
-            for store in (self.created, self.trades, self.last_trade, self.flow,
-                          self.vq, self.vt, self.rq, self.peak_price,
-                          self.last_buy_slot, self.first_held_slot,
-                          self.partials_done, self.harvest_done):
-                store.pop(mint, None)
-            self.completed.discard(mint)
-
-    def on_batch(self, msg):
+    def handle_batch(self, msg):
         seq = msg.get("seq")
-        try:
-            self.slot = first_int(msg, ("slot",), self.slot)
-            touched = set()
-            events = msg.get("events")
-            if isinstance(events, list):
-                for ev in events:
-                    self.on_event(ev, touched)
-            marks = msg.get("marks")
-            if isinstance(marks, dict):
-                marks = [dict(v, mint=k) if isinstance(v, dict) else {"mint": k}
-                         for k, v in marks.items()]
-            if isinstance(marks, list):
-                for mark in marks:
-                    self.on_mark(mark, touched)
-            fills = msg.get("fills")
-            if isinstance(fills, list):
-                for fill in fills:
-                    self.on_fill(fill)
-            self.on_portfolio(msg)
-            orders = self.decide(touched)
-            self.prune()
-        except Exception:
-            orders = []
+        self.current_slot = max(self.current_slot, as_int(msg.get("slot")))
+        capital = msg.get("capital") or {}
+        if isinstance(capital, dict) and capital.get("lamports") is not None:
+            self.capital = as_int(capital["lamports"])
+            cash = first_int(capital, ("cash_lamports", "cash"))
+            if cash is not None:
+                self.cash = cash
+        cash = first_int(msg, ("cash_lamports",))
+        if cash is not None:
+            self.cash = cash
+        events = msg.get("events") or msg.get("updates") or msg.get("items") or []
+        for event in events:
+            self.apply_event(event)
+        positions = msg.get("positions")
+        fills = msg.get("fills") or msg.get("executions") or []
+        for fill in fills:
+            self.apply_fill(fill, positions is not None)
+        if positions is not None:
+            seen = set()
+            for pos in positions:
+                if isinstance(pos, dict):
+                    mint = pos.get("mint") or pos.get("token") or pos.get("address")
+                    if mint:
+                        seen.add(mint)
+                self.sync_position(pos)
+            for mint in list(self.positions):
+                if mint not in seen:
+                    del self.positions[mint]
+        self.apply_errors(msg.get("errors") or [])
+        self.prune()
+        orders = self.make_orders()
         return {"type": "reply", "seq": seq, "orders": orders}
 
 
 def main():
     bot = Bot()
-    out = sys.stdout
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -468,18 +529,13 @@ def main():
             continue
         kind = msg.get("type")
         if kind == "hello":
-            try:
-                bot.on_hello(msg)
-            except Exception:
-                pass
-            # No reply to hello: replying would shift every later seq.
-            continue
-        if kind == "done":
+            bot.store_hello(msg)
+        elif kind == "batch":
+            reply = bot.handle_batch(msg)
+            sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+        elif kind == "done":
             return
-        if kind == "batch":
-            reply = bot.on_batch(msg)
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
 
 
 if __name__ == "__main__":

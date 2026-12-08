@@ -1,35 +1,36 @@
 # Pump.fun 6H Paper Bot
 
 [![make.fun bounty](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
-[![rank](https://make.fun/badge/boboiday/pumpfun-6h-paper-bot/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
+[![leaderboard rank](https://make.fun/badge/boboiday/pumpfun-6h-paper-bot/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
 [![reward](https://make.fun/badge/boboiday/pumpfun-6h-paper-bot/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
 
-Deterministic paper-trading bot for the make.fun bounty
-`u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8`, built by boboiday
-in the `pumpfun-6h-paper-bot` repository.
+Deterministic Python 3.13 standard-library paper-trading bot for the
+`u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8` bounty.
 
 ## Strategy
 
-- Reads the hello line silently, answers each batch with exactly one reply
-  echoing that batch's seq, and exits silently on done.
-- Probes young coins (age at most 200 slots, 1–8 SOL real quote reserves,
-  at least 3 trades) with tiny entries capped at 0.02 SOL, at most two per
-  batch and five committed mints at a time.
-- Adds only into proven winners: at least 1.5x average cost, near peak,
-  buy flow ahead of sell flow, sized toward a 15% equity target (35% for
-  strong runners above 25 SOL reserves).
-- Exits on a drop to 80% of average cost, a trailing stop from a 1.4x peak,
-  240 slots without a trade, or a long-held position under 1.10x; takes
-  30% partials at 1.8x and 3.0x and harvests 40% at 50/68 SOL reserves.
-- Keeps a 20% equity cash reserve, halves adds under 7 SOL equity, and
-  restricts adds after a drawdown deeper than 35%.
+One mechanism, escalated in stages:
+
+1. **Probe** — small entries (at most two per batch, at most five committed
+   positions) into young coins (age at most 200 slots) with 1–8 SOL of real
+   quote reserves and at least three trades. Probe size is capped by 1% of
+   real quote reserves, 0.02 SOL, and 0.4% of equity, while keeping a 20%
+   equity cash reserve.
+2. **Add** — only to held winners at least 1.5x average cost, near their
+   peak, with buy volume above sell volume over the last 30 slots, sized
+   toward a 15% equity target (35% for positions above 2x in deep pools).
+3. **Exit** — stop at 80% of average cost, trail from peaks above 1.4x,
+   leave stale or long-held flat positions, take 30% partials at 1.8x and
+   3.0x, and harvest 40% as real quote reserves reach 50 and 68 SOL.
+
+All sizing respects pending orders, free cash, per-mint pending limits, and
+a 16-order batch cap. Identical input produces identical output.
 
 ## Run
 
-```bash
+```sh
 python3 main.py
 ```
 
-The bot speaks newline-delimited JSON on stdin/stdout using only the
-Python 3.13 standard library, with no network access and fully
-deterministic output.
+The bot reads newline-delimited JSON messages on stdin (`hello`, `batch`,
+`done`) and writes one JSON reply per batch on stdout.
