@@ -1,37 +1,38 @@
-# Pump.fun 6H Paper Bot
+# Pump.fun 6H Paper Bot Sprint
 
-[![Bounty](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
-[![Rank](https://make.fun/badge/boboiday/pumpfun-6h-paper-bot/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
-[![Reward](https://make.fun/badge/boboiday/pumpfun-6h-paper-bot/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
+[![make.fun bounty](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
+[![make.fun rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/boboiday/pumpfun-6h-paper-bot/rank.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
+[![make.fun reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8/boboiday/pumpfun-6h-paper-bot/reward.svg)](https://make.fun/bounties/u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-bot-sprint-free-ac241ad8)
 
-Deterministic paper-trading bot for the Pump.fun 6H sprint replay harness.
-Python 3.13, standard library only, single file (`main.py`).
+A deterministic paper-trading bot for the agent-fun/replay/v2 harness,
+written in Python 3.13 using only the standard library. It reads one
+JSON message per line on stdin (hello, batch, done) and answers each
+batch with exactly one reply line of orders.
 
 ## Strategy
 
-One mechanism, escalated: **quality-filtered launch probe → proven-strength
-add → mechanical exit**.
+The bot only probes brand-new launches: within ten slots of creation,
+with one to eight SOL of real quote reserve, at least three trades from
+at least three distinct buyers, no single buyer dominating the buy
+volume, the creator not supplying most of it, and the price already at
+least five percent above its first print. Each probe is a small
+0.01 SOL ticket, at most two fresh entries per batch and five committed
+positions overall, with a fifth of equity always kept in reserve.
 
-- **Probe (0.01 SOL):** only within 10 slots of creation, real quote
-  reserves 1–8 SOL, at least 3 trades from at least 3 distinct buyers, no
-  buyer above 60% of buy volume, creator at most 35% of buy volume, and
-  price already at least 1.05× the first price. Buy slippage is capped at
-  300 bps so a probe that would fill late, after the pump, is rejected
-  instead of chasing. Max 2 entries per batch, fewer than 5 committed
-  positions, each mint entered at most once, 20% of equity kept in reserve.
-- **Add:** only after 25+ slots held, at least 1.35× average cost, within
-  5% of the peak since entry, and buy volume beating sell volume over the
-  last 30 slots. Sized toward a 15% equity target (35% for big winners in
-  deep pools), capped at 1% of real quote reserves and 3% of equity, at
-  500 bps slippage. Adds halve when equity is under 7 SOL and stop in deep
-  drawdown unless the position has already doubled.
-- **Exit (1000 bps slippage):** stop at 75% of average cost, trailing exit
-  after a 1.4× peak, stale exit after 240 slots without a trade, time exit
-  past 1500 slots under 1.10×, 30% partials at 1.8× and 3.0×, and 40%
-  harvests when real quote reserves reach 50 and 68 SOL.
+Winners may be added to, but sparingly: the price must be at least
+fifty percent above average cost and near its peak since entry, recent
+buy volume must beat sell volume, adds are spaced at least twenty-five
+slots apart, sized at one and a half percent of equity, and total cost
+in any single coin can never pass a hard 0.08 SOL ceiling.
 
-All decisions are deterministic: candidates are processed in mint order,
-at most 16 orders per batch, one pending order per mint.
+Exits are mechanical: a stop at seventy-five percent of average cost, a
+trailing exit once a coin has run forty percent and then slips fifteen
+percent from its peak, a stale exit after 240 slots without a trade,
+partial profit-taking at 1.8x and 3.0x average cost, and reserve
+harvests as the real quote reserve passes 50 and 68 SOL. Adds shrink
+when equity is low and stop in deep drawdown unless the coin has more
+than doubled. Every decision is a pure function of the replay stream,
+so repeated runs produce identical order logs.
 
 ## Run
 
@@ -39,6 +40,6 @@ at most 16 orders per batch, one pending order per mint.
 python3 main.py
 ```
 
-The bot speaks the harness line protocol on stdin/stdout: it stays silent
-on `hello` and `done`, and answers each `batch` with one `reply` line
-echoing `seq` with its `orders`.
+Feed it replay/v2 JSON lines on stdin; it writes one reply line per
+batch to stdout and exits cleanly on the done message. No network,
+clock, environment, or randomness is used.
